@@ -1,0 +1,3 @@
+telethon>=1.46
+qrcode[pil]>=8.0
+pillow>=10.0

@@ -1,0 +1,26 @@
+# --- Private: never commit ---
+# Telegram login session (full access to the account)
+*.session
+*.session-journal
+# api_id / api_hash / phone number
+config.json
+# Contact backups exported from the app
+*.csv
+
+# --- Python ---
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+*.spec
+
+# --- Editors / OS ---
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+Desktop.ini
+.DS_Store
