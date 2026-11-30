@@ -1,3 +1,5 @@
+<img src="icon.png" width="96" align="right" alt="icon">
+
 # Telegram Contacts Cleaner
 
 A small desktop tool (Python + Tkinter + [Telethon](https://github.com/LonamiWebs/Telethon)) that
@@ -66,6 +68,8 @@ Once you are logged in, a green bar at the top shows the account, with a **Log o
 | `tg_contacts_cleaner.py` | the application |
 | `requirements.txt` | Python dependencies (Telethon, qrcode, Pillow) |
 | `run.bat` | Windows launcher; sets up `.venv` on the first run |
+| `icon.ico`, `icon.png` | application icon (window, taskbar) |
+| `tools/make_icon.py` | regenerates the icon: `python tools/make_icon.py` (needs Pillow) |
 | `config.json` | *created at run time*: api_id, api_hash, last phone number |
 | `tg_contacts_cleaner.session` | *created at run time*: your Telegram login |
 

@@ -86,6 +86,7 @@ class App:
         self.root = root
         root.title("Telegram Cloud Contacts Cleaner")
         root.geometry("900x620")
+        self.set_icon()
         self.q = queue.Queue()
         self.runner = AsyncRunner(self.q)
         self.client = None
@@ -116,6 +117,18 @@ class App:
         self.root.after(100, self.pump)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(200, self.auto_connect)
+
+    def set_icon(self):
+        ico = os.path.join(APP_DIR, "icon.ico")
+        png = os.path.join(APP_DIR, "icon.png")
+        try:
+            if os.name == "nt" and os.path.exists(ico):
+                self.root.iconbitmap(default=ico)   # default= also covers dialogs
+            elif os.path.exists(png):
+                self._icon_img = tk.PhotoImage(file=png)
+                self.root.iconphoto(True, self._icon_img)
+        except tk.TclError:
+            pass  # a missing or broken icon must not stop the app
 
     # ---------------- infrastructure ----------------
     def pump(self):
@@ -703,6 +716,14 @@ class App:
 
 
 def main():
+    if os.name == "nt":
+        # Own taskbar identity, so Windows shows our icon instead of python.exe's.
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "Symnok.TelegramContactsCleaner")
+        except (AttributeError, OSError):
+            pass
     root = tk.Tk()
     App(root)
     root.mainloop()
