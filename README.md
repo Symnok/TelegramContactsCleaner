@@ -17,6 +17,8 @@ or removes it. This tool can.
 * **Telegram contacts** (people who have Telegram): list, sort, export to CSV, delete selected or all.
 * **Imported phone book** (raw synced entries, including people *without* Telegram): list,
   delete selected numbers, or wipe them all at once.
+* **Channels & groups**: list every channel and group you are in, 25 per page, and
+  *Unsubscribe and Delete* or *Unsubscribe, Block and Delete* the selected ones.
 * Deletes run in batches of 100 with pauses. Telegram flood limits (`FLOOD_WAIT`) are waited out automatically.
 * **Log out** ends the session on Telegram's server.
 
@@ -55,6 +57,20 @@ Once you are logged in, a green bar at the top shows the account, with a **Log o
   (`contacts.deleteByPhones`). Telegram treats the listing as a data export: it may ask you to approve
   it in another Telegram app (a "Data export request" service message), or make a newly logged-in session
   wait about 24 hours. *Delete ALL imported* works without the list.
+
+**Channels & groups tab.** Loads automatically the first time you open it.
+* 25 channels/groups per page. *Next 25* loads the next page and *Previous* goes back; pages already
+  loaded are not reloaded. *Reload* starts again from the first page. Archived chats are included
+  and marked in the *Archived* column.
+* Select rows (Ctrl/Shift-click, Shift+Up/Down, Ctrl+A or *Select all* for the whole page), then:
+  * **Unsubscribe and Delete**: leaves the channel or group and removes it from your chat list
+    (for basic groups the chat history is deleted too, only for you).
+  * **Unsubscribe, Block and Delete**: the same, but first puts the channel or group on your blocked list.
+    Telegram may refuse to block some basic groups. Those are still left and deleted, and the result
+    window lists them.
+* The confirmation lists what will be removed and warns about channels or groups you **own**.
+  Leaving your own channel does not delete it for other members.
+* Items are processed one per second. Telegram flood limits are waited out.
 
 ### Remove everything
 1. Telegram contacts tab → *Delete ALL*.

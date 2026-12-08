@@ -63,15 +63,49 @@ class AsyncRunner:
         return fut
 
 
-async def call_with_flood_wait(client, request, status=None):
-    """Run a request; if Telegram says FLOOD_WAIT, sleep the asked time and retry."""
+async def retry_flood(make_coro, status=None):
+    """Await make_coro(); if Telegram says FLOOD_WAIT, sleep the asked time and retry."""
     while True:
         try:
-            return await client(request)
+            return await make_coro()
         except errors.FloodWaitError as exc:
             if status:
                 status(f"Telegram flood limit - waiting {exc.seconds} s...")
             await asyncio.sleep(exc.seconds + 1)
+
+
+async def call_with_flood_wait(client, request, status=None):
+    return await retry_flood(lambda: client(request), status)
+
+
+CHAT_TYPES = (types.Channel, types.Chat, types.ChannelForbidden, types.ChatForbidden)
+PAGE_SIZE = 25
+
+
+def chat_kind(e):
+    if isinstance(e, types.Chat):
+        return "Group"
+    if isinstance(e, types.ChatForbidden):
+        return "Group (no access)"
+    if isinstance(e, types.ChannelForbidden):
+        return "Channel (no access)"
+    if getattr(e, "megagroup", False):
+        return "Supergroup"
+    if getattr(e, "gigagroup", False):
+        return "Broadcast group"
+    return "Channel"
+
+
+def chat_role(e):
+    if getattr(e, "creator", False):
+        return "Owner"
+    if getattr(e, "admin_rights", None):
+        return "Admin"
+    if getattr(e, "left", False):
+        return "Left"
+    if isinstance(e, (types.ChatForbidden, types.ChannelForbidden)):
+        return "Removed"
+    return "Member"
 
 
 def user_name(u):
@@ -106,6 +140,7 @@ class App:
         self.build_login_tab()
         self.build_contacts_tab()
         self.build_saved_tab()
+        self.build_channels_tab()
         bottom = ttk.Frame(root)
         bottom.pack(fill="x", side="bottom", before=self.nb)
         ttk.Button(bottom, text="Exit", command=self.on_close).pack(side="right", padx=4, pady=2)
@@ -421,6 +456,7 @@ class App:
             self.nb.select(0)
             self.clear_tree(self.tree)
             self.clear_tree(self.stree)
+            self.reset_channels()
             self.status.set("Logged out.")
 
         self.runner.run(self.client.log_out(), ok, self.err("Log out failed"))
@@ -480,9 +516,13 @@ class App:
 
     def on_tab_changed(self, _event=None):
         idx = self.nb.index(self.nb.select())
-        tree = {1: getattr(self, "tree", None), 2: getattr(self, "stree", None)}.get(idx)
+        tree = {1: getattr(self, "tree", None), 2: getattr(self, "stree", None),
+                3: getattr(self, "ctree", None)}.get(idx)
         if tree is not None:
             tree.focus_set()
+        # First visit to the channels tab: load the first page.
+        if idx == 3 and self.client and not self.ch_pages and not self.ch_loading:
+            self.load_channels()
 
     @staticmethod
     def sort_tree(tree, col):
@@ -588,7 +628,7 @@ class App:
     # ---------------- Imported / synced phone book tab ----------------
     def build_saved_tab(self):
         f = ttk.Frame(self.nb, padding=8)
-        self.nb.add(f, text="3. Imported phone book (incl. non-Telegram)")
+        self.nb.add(f, text="3. Imported phone book")
         ttk.Label(f, wraplength=860, foreground="gray", text=(
             "Raw phone-book entries uploaded by any of your devices (also people who have no "
             "Telegram). Listing them needs a 'data export' (takeout) session: Telegram may ask "
@@ -694,6 +734,207 @@ class App:
 
         self.runner.run(self.client(functions.contacts.ResetSavedRequest()), ok,
                         self.err("Reset failed"))
+
+    # ---------------- Channels & groups tab ----------------
+    def build_channels_tab(self):
+        self.ch_pages = []      # list of pages; each page is a list of telethon Dialogs
+        self.ch_page = 0
+        self.ch_iter = None
+        self.ch_done = False
+        self.ch_loading = False
+        self.ch_items = {}      # iid -> Dialog, for the page on screen
+
+        f = ttk.Frame(self.nb, padding=8)
+        self.nb.add(f, text="4. Channels & groups")
+        ttk.Label(f, wraplength=860, foreground="gray", text=(
+            f"Channels and groups you are in, {PAGE_SIZE} per page. Select rows (Ctrl/Shift-click, "
+            "Shift+Up/Down, Ctrl+A or 'Select all' for the whole page), then choose an action. "
+            "'Block' also puts the channel/group itself on your blocked list "
+            "(Telegram may refuse this for some basic groups).")).pack(anchor="w")
+
+        bar = ttk.Frame(f)
+        bar.pack(fill="x", pady=4)
+        ttk.Button(bar, text="Reload", command=self.load_channels).pack(side="left")
+        ttk.Button(bar, text="Export CSV...", command=lambda: self.export_csv(self.ctree)).pack(side="left", padx=4)
+        ttk.Button(bar, text="Select all", command=lambda: self.ctree.selection_set(self.ctree.get_children(""))).pack(side="left")
+        ttk.Button(bar, text="Unsubscribe, Block and Delete",
+                   command=lambda: self.channel_action(block=True)).pack(side="right")
+        ttk.Button(bar, text="Unsubscribe and Delete",
+                   command=lambda: self.channel_action(block=False)).pack(side="right", padx=4)
+
+        self.ctree = self.make_tree(f, [("title", "Title", 280), ("kind", "Type", 120),
+                                        ("username", "Username", 140), ("members", "Members", 80),
+                                        ("role", "My role", 80), ("archived", "Archived", 70)])
+        self.bind_select_all(self.ctree)
+
+        pager = ttk.Frame(f)
+        pager.pack(fill="x", pady=(4, 0))
+        self.ch_prev_btn = ttk.Button(pager, text="◀ Previous", command=self.channels_prev,
+                                      state="disabled")
+        self.ch_prev_btn.pack(side="left")
+        self.ch_next_btn = ttk.Button(pager, text=f"Next {PAGE_SIZE} ▶", command=self.channels_next,
+                                      state="disabled")
+        self.ch_next_btn.pack(side="right")
+        self.ch_page_label = ttk.Label(pager, text="Not loaded", anchor="center")
+        self.ch_page_label.pack(side="left", fill="x", expand=True)
+
+    def reset_channels(self):
+        self.ch_pages, self.ch_page, self.ch_iter = [], 0, None
+        self.ch_done, self.ch_items = False, {}
+        self.clear_tree(self.ctree)
+        self.ch_page_label.config(text="Not loaded")
+        self.update_pager()
+
+    def update_pager(self):
+        busy = self.ch_loading
+        self.ch_prev_btn.config(state="normal" if self.ch_page > 0 and not busy else "disabled")
+        more = self.ch_page + 1 < len(self.ch_pages) or not self.ch_done
+        self.ch_next_btn.config(state="normal" if self.ch_pages and more and not busy else "disabled")
+
+    def load_channels(self):
+        """(Re)start from the first page."""
+        if self.need_login() or self.ch_loading:
+            return
+        self.reset_channels()
+        self.fetch_channel_page()
+
+    def fetch_channel_page(self):
+        """Read dialogs until PAGE_SIZE more channels/groups are found (users and bots are skipped)."""
+        self.ch_loading = True
+        self.update_pager()
+        self.status.set("Loading channels and groups...")
+
+        async def go():
+            if self.ch_iter is None:
+                self.ch_iter = self.client.iter_dialogs()   # all folders, archived included
+            page = []
+            while len(page) < PAGE_SIZE:
+                try:
+                    d = await self.ch_iter.__anext__()
+                except StopAsyncIteration:
+                    self.ch_done = True
+                    break
+                if isinstance(d.entity, CHAT_TYPES):
+                    page.append(d)
+            return page
+
+        def ok(page):
+            self.ch_loading = False
+            if page:
+                self.ch_pages.append(page)
+                self.ch_page = len(self.ch_pages) - 1
+            self.show_channel_page()
+            if not page and not self.ch_pages:
+                self.ch_page_label.config(text="You are not in any channels or groups.")
+            self.status.set("Loaded." if not self.ch_done else "Loaded - this is the last page.")
+
+        def bad(exc):
+            self.ch_loading = False
+            self.update_pager()
+            self.err("Load channels failed")(exc)
+
+        self.runner.run(go(), ok, bad)
+
+    def show_channel_page(self):
+        self.clear_tree(self.ctree)
+        self.ch_items.clear()
+        page = self.ch_pages[self.ch_page] if self.ch_pages else []
+        for n, d in enumerate(page):
+            e = d.entity
+            iid = f"c{d.id}"
+            self.ch_items[iid] = d
+            members = getattr(e, "participants_count", None)
+            self.ctree.insert("", "end", iid=iid, values=(
+                d.name or "(no title)", chat_kind(e),
+                ("@" + e.username) if getattr(e, "username", None) else "",
+                members if members is not None else "",
+                chat_role(e), "yes" if d.folder_id == 1 else ""))
+        if self.ch_pages:
+            first = self.ch_page * PAGE_SIZE + 1
+            tail = "" if self.ch_done and self.ch_page == len(self.ch_pages) - 1 else "  (more available)"
+            self.ch_page_label.config(
+                text=f"Page {self.ch_page + 1}: {len(page)} item(s), from #{first}{tail}")
+        self.update_pager()
+        self.ctree.focus_set()
+
+    def channels_next(self):
+        if self.ch_loading:
+            return
+        if self.ch_page + 1 < len(self.ch_pages):
+            self.ch_page += 1
+            self.show_channel_page()
+        elif not self.ch_done:
+            self.fetch_channel_page()
+
+    def channels_prev(self):
+        if self.ch_page > 0 and not self.ch_loading:
+            self.ch_page -= 1
+            self.show_channel_page()
+
+    def channel_action(self, block):
+        if self.need_login():
+            return
+        sel = [i for i in self.ctree.selection() if i in self.ch_items]
+        if not sel:
+            messagebox.showinfo("Channels & groups", "Select rows first ('Select all' takes the whole page).")
+            return
+        dialogs = [self.ch_items[i] for i in sel]
+        what = "Unsubscribe, BLOCK and delete" if block else "Unsubscribe and delete"
+        msg = f"{what} {len(dialogs)} channel(s)/group(s)?\n\n"
+        msg += "\n".join("  • " + (d.name or "(no title)") for d in dialogs[:10])
+        if len(dialogs) > 10:
+            msg += f"\n  ... and {len(dialogs) - 10} more"
+        owned = [d.name for d in dialogs if getattr(d.entity, "creator", False)]
+        if owned:
+            msg += (f"\n\nWARNING: you OWN {len(owned)} of these ({', '.join(owned[:3])}"
+                    f"{'...' if len(owned) > 3 else ''}). Leaving does not delete them for others, "
+                    "but you lose them from your list.")
+        msg += "\n\nThis cannot be undone."
+        if not messagebox.askyesno("Confirm", msg, icon="warning"):
+            return
+
+        async def go():
+            results = []
+            for n, (iid, d) in enumerate(zip(sel, dialogs), 1):
+                self.set_status(f"{n}/{len(dialogs)}: {d.name}")
+                block_note = None
+                try:
+                    if block:
+                        try:
+                            await call_with_flood_wait(
+                                self.client, functions.contacts.BlockRequest(id=d.input_entity),
+                                self.set_status)
+                        except errors.RPCError as exc:
+                            block_note = exc.message or type(exc).__name__
+                    await retry_flood(lambda: self.client.delete_dialog(d.input_entity), self.set_status)
+                    results.append((iid, d.name, None, block_note))
+                except errors.RPCError as exc:
+                    results.append((iid, d.name, exc.message or type(exc).__name__, block_note))
+                except Exception as exc:  # noqa: BLE001
+                    results.append((iid, d.name, f"{type(exc).__name__}: {exc}", block_note))
+                if n < len(dialogs):
+                    await asyncio.sleep(1)   # gentle pace, avoids flood limits
+            return results
+
+        def ok(results):
+            done_ids = {iid for iid, _, err, _ in results if not err}
+            page = self.ch_pages[self.ch_page]
+            self.ch_pages[self.ch_page] = [d for d in page if f"c{d.id}" not in done_ids]
+            self.show_channel_page()
+            failed = [(name, err) for _, name, err, _ in results if err]
+            no_block = [(name, note) for _, name, err, note in results if note and not err]
+            text = f"Left and deleted: {len(done_ids)} of {len(results)}."
+            if block:
+                text += f"\nBlocked: {sum(1 for r in results if r[3] is None)}."
+            if no_block:
+                text += "\n\nTelegram refused to block (left and deleted anyway):\n" + "\n".join(
+                    f"  • {n}: {e}" for n, e in no_block[:10])
+            if failed:
+                text += "\n\nFailed:\n" + "\n".join(f"  • {n}: {e}" for n, e in failed[:10])
+            (messagebox.showwarning if failed else messagebox.showinfo)("Done", text)
+            self.status.set(f"Done: {len(done_ids)} left and deleted, {len(failed)} failed.")
+
+        self.runner.run(go(), ok, self.err("Action failed"))
 
     # ---------------- misc ----------------
     def export_csv(self, tree):
